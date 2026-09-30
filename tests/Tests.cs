@@ -182,6 +182,37 @@ namespace Rewind.Tests
             });
             Run("ring: bad count is refused", () => Throws<ArgumentOutOfRangeException>(() => new ChunkRing(TimeSpan.FromSeconds(1)).Add(new byte[2], 3, DateTime.UtcNow)));
             Run("ring: zero window is refused", () => Throws<ArgumentOutOfRangeException>(() => new ChunkRing(TimeSpan.Zero)));
+            Run("ring: asks for a cleanup once per threshold of dropped bytes", () =>
+            {
+                var cleanups = 0;
+                var ring = new ChunkRing(TimeSpan.FromSeconds(1), 100, () => cleanups++);
+                var t0 = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+                ring.Add(new byte[60], 60, t0);
+                ring.Add(new byte[60], 60, t0.AddSeconds(2)); // drops 60: under the threshold
+                Equal(0, cleanups);
+                ring.Add(new byte[60], 60, t0.AddSeconds(4)); // drops 60 more: 120 >= 100
+                Equal(1, cleanups);
+                ring.Add(new byte[60], 60, t0.AddSeconds(6)); // count restarted: 60 again
+                Equal(1, cleanups);
+                Equal(60L, ring.Bytes);
+            });
+            Run("ring: clear starts the cleanup count over", () =>
+            {
+                var cleanups = 0;
+                var ring = new ChunkRing(TimeSpan.FromSeconds(1), 100, () => cleanups++);
+                var t0 = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+                ring.Add(new byte[60], 60, t0);
+                ring.Add(new byte[60], 60, t0.AddSeconds(2)); // 60 dropped
+                ring.Clear();
+                ring.Add(new byte[60], 60, t0.AddSeconds(4));
+                ring.Add(new byte[60], 60, t0.AddSeconds(6)); // 60 dropped since the clear
+                Equal(0, cleanups);
+            });
+            Run("ring: a bad cleanup threshold or hook is refused", () =>
+            {
+                Throws<ArgumentOutOfRangeException>(() => new ChunkRing(TimeSpan.FromSeconds(1), 0, () => { }));
+                Throws<ArgumentNullException>(() => new ChunkRing(TimeSpan.FromSeconds(1), 100, null));
+            });
 
             var pat = TsPacket(0, true, false, Pat(4096));
             var pmt = TsPacket(4096, true, false, Pmt(new byte[] { 0x1b, 0x0f }, new[] { 256, 257 }));
