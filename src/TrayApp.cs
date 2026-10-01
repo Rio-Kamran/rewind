@@ -125,8 +125,15 @@ namespace Rewind
                 Fatal(error.Message);
                 return false;
             }
-            if (ffmpeg != null) StartCapture(ffmpeg);
-            else FetchFfmpeg(); // one-time: capture starts when the download lands
+            var folder = FfmpegFetcher.DefaultFolder;
+            if (FfmpegFetcher.NeedsRefetch(ffmpeg, folder, FfmpegFetcher.ReadMarker(folder)))
+            {
+                // A copy fetched by v2.2.4 or older came from the moving "latest" and may not work.
+                Log.Warn("fetched ffmpeg isn't build " + FfmpegFetcher.Build + "; replacing it");
+                FetchFfmpeg(true);
+            }
+            else if (ffmpeg != null) StartCapture(ffmpeg);
+            else FetchFfmpeg(false); // one-time: capture starts when the download lands
             return true;
         }
 
@@ -176,12 +183,14 @@ namespace Rewind
         }
 
         /// <summary>No ffmpeg anywhere: download it (about 110 MB, once) and then start capture.</summary>
-        private void FetchFfmpeg()
+        private void FetchFfmpeg(bool replacing)
         {
             _icon.Icon = _pausedIcon;
             SetTooltip("Rewind: getting ffmpeg");
-            Log.Info("ffmpeg not found; downloading it from " + FfmpegFetcher.ZipUrl + " into " + FfmpegFetcher.DefaultFolder);
-            Balloon("One-time setup", "Rewind needs ffmpeg (about 110 MB). Downloading it now; recording starts when it's done.", ToolTipIcon.Info);
+            Log.Info((replacing ? "replacing fetched ffmpeg" : "ffmpeg not found") + "; downloading it from " + FfmpegFetcher.ZipUrl + " into " + FfmpegFetcher.DefaultFolder);
+            Balloon(replacing ? "Fixing ffmpeg" : "One-time setup",
+                (replacing ? "Rewind is swapping in the ffmpeg it's tested with" : "Rewind needs ffmpeg")
+                + " (about 110 MB). Downloading it now; recording starts when it's done.", ToolTipIcon.Info);
             var folder = FfmpegFetcher.DefaultFolder;
             var worker = new Thread(() =>
             {
@@ -198,6 +207,14 @@ namespace Rewind
                 OnUi(() =>
                 {
                     if (_disposed) return;
+                    var old = Path.Combine(folder, "ffmpeg.exe");
+                    if (path == null && replacing && File.Exists(old))
+                    {
+                        // Fetch only removes the old copy once the new one is checked, so it's still here.
+                        Log.Error("ffmpeg replacement failed: " + failure + "; carrying on with the old copy, will retry next start");
+                        StartCapture(old);
+                        return;
+                    }
                     if (path == null)
                     {
                         Log.Error("ffmpeg download failed: " + failure);

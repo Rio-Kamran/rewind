@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
+using System.Text;
 using System.Windows.Forms;
 using Rewind;
 
@@ -324,6 +325,29 @@ namespace Rewind.Tests
                 True(!FfmpegFetcher.IsFfmpegEntry("ffmpeg-master-latest-win64-gpl/doc/ffmpeg.exe.txt"), "a doc is not it");
                 Equal("43 MB of 110 MB", FfmpegFetcher.Progress(43 * 1048576L, 110 * 1048576L));
                 Equal("43 MB", FfmpegFetcher.Progress(43 * 1048576L, -1));
+            });
+            Run("ffmpeg fetch: pinned to one dated build, never the moving 'latest'", () =>
+            {
+                Equal("N-125875-g5d4d3bdc61", FfmpegFetcher.Build);
+                Contains(FfmpegFetcher.ZipUrl, "/download/autobuild-2026-07-31-16-16/ffmpeg-N-125875-g5d4d3bdc61-win64-gpl.zip");
+                True(!FfmpegFetcher.ZipUrl.Contains("latest"), "no latest in the url");
+                Equal(64, FfmpegFetcher.ZipSha256.Length);
+            });
+            Run("ffmpeg fetch: sha-256 hex of a stream", () =>
+            {
+                using (var s = new MemoryStream(Encoding.ASCII.GetBytes("abc")))
+                    Equal("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", FfmpegFetcher.Sha256Hex(s));
+            });
+            Run("ffmpeg fetch: an old fetched copy gets replaced, anyone else's ffmpeg is left alone", () =>
+            {
+                var folder = @"C:\data\Rewind\ffmpeg";
+                var fetched = @"C:\data\Rewind\ffmpeg\ffmpeg.exe";
+                True(FfmpegFetcher.NeedsRefetch(fetched, folder, null), "fetched, no marker (v2.2.4 and older)");
+                True(FfmpegFetcher.NeedsRefetch(fetched, folder, "N-127043-g5a54fcf75e"), "fetched, other build");
+                True(!FfmpegFetcher.NeedsRefetch(fetched, folder, "N-125875-g5d4d3bdc61\r\n"), "fetched, pinned build");
+                True(!FfmpegFetcher.NeedsRefetch(@"c:\DATA\rewind\FFMPEG\ffmpeg.exe", folder, FfmpegFetcher.Build), "case doesn't matter");
+                True(!FfmpegFetcher.NeedsRefetch(@"C:\tools\ffmpeg.exe", folder, null), "PATH or config copy: not ours");
+                True(!FfmpegFetcher.NeedsRefetch(null, folder, null), "none found: the normal fetch handles it");
             });
             Run("ffmpeg locator: next to the exe, then the fetched copy, then PATH", () =>
             {
