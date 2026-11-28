@@ -746,6 +746,7 @@ namespace Rewind.Tests
                 Throws<ArgumentOutOfRangeException>(() => new VoiceActivity(0, 1));
             });
             UpdateTests();
+            PlayerTests();
 
             Console.WriteLine();
             Console.WriteLine(string.Format("{0} passed, {1} failed", _passed, _failed));

@@ -51,6 +51,7 @@ namespace Rewind
         private bool _deleteArmed;
         private bool _sharing;
         private bool _reallyClosing;
+        private PlayerForm _player;
 
         public ClipsForm(IRewindControl control, string appDir)
         {
@@ -419,12 +420,35 @@ namespace Rewind
 
         // ---- actions ----
 
+        /// <summary>Videos open in Rewind's own player (both audio tracks, scrubbing); screenshots in the default image viewer.</summary>
         private void Play()
         {
             var clip = _grid.Selected;
             if (clip == null) return;
-            try { Process.Start(new ProcessStartInfo(clip.Path) { UseShellExecute = true }); }
-            catch (Exception error) { Say("Couldn't play it: " + error.Message); }
+            if (clip.IsImage || _control.FfmpegPath == null)
+            {
+                try { Process.Start(new ProcessStartInfo(clip.Path) { UseShellExecute = true }); }
+                catch (Exception error) { Say("Couldn't open it: " + error.Message); }
+                return;
+            }
+            PlayerMedia media;
+            try { media = PlayerForm.Probe(_control.FfmpegPath, clip.Path); }
+            catch (Exception error)
+            {
+                Log.Warn("player: can't open " + clip.FileName + ": " + error.Message);
+                Say("Couldn't play it: " + error.Message);
+                return;
+            }
+            var bounds = Rectangle.Empty;
+            if (_player != null && !_player.IsDisposed)
+            {
+                if (_player.WindowState == FormWindowState.Normal && _player.FormBorderStyle != FormBorderStyle.None) bounds = _player.Bounds;
+                _player.Close();
+            }
+            _player = new PlayerForm(_control.FfmpegPath, clip, media, (c, owner) => TrimClip(c, owner));
+            if (!bounds.IsEmpty) { _player.StartPosition = FormStartPosition.Manual; _player.Bounds = bounds; }
+            _player.FormClosed += (s, e) => { if (s == _player) _player = null; };
+            _player.Show();
         }
 
         private void ShowInFolder()
@@ -500,12 +524,17 @@ namespace Rewind
 
         private void Trim()
         {
-            var clip = _grid.Selected;
+            TrimClip(_grid.Selected, this);
+        }
+
+        /// <summary>The trim dialog for one clip, over <paramref name="owner"/> (this window, or the player).</summary>
+        private void TrimClip(ClipInfo clip, IWin32Window owner)
+        {
             if (clip == null || clip.IsImage) return;
             if (_control.FfmpegPath == null) { Say("Rewind is still getting ffmpeg; try again in a minute."); return; }
             using (var dialog = new TrimForm(_control, clip, _thumbFolder))
             {
-                if (dialog.ShowDialog(this) != DialogResult.OK || dialog.SavedPath == null) return;
+                if (dialog.ShowDialog(owner) != DialogResult.OK || dialog.SavedPath == null) return;
                 RefreshClips();
                 if (!_grid.Select(dialog.SavedPath))
                     _detail.Text = Path.GetFileName(dialog.SavedPath) + " saved next to the clip and copied: paste it into Discord with Ctrl+V.";
