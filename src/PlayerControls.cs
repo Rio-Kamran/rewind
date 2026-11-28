@@ -36,7 +36,7 @@ namespace Rewind
         private static extern int StretchDIBits(IntPtr hdc, int xDest, int yDest, int wDest, int hDest, int xSrc, int ySrc, int wSrc, int hSrc,
             byte[] bits, ref BitmapInfoHeader info, int usage, int rop);
 
-        private const int Halftone = 4;
+        private const int ColorOnColor = 3;
         private const int SrcCopy = 0x00CC0020;
         private readonly object _gate = new object();
         private IntPtr _hwnd;
@@ -118,7 +118,7 @@ namespace Rewind
             {
                 var shapeW = _frame != null ? _frameWidth : _videoWidth;
                 var shapeH = _frame != null ? _frameHeight : _videoHeight;
-                var target = PlayerPlan.Fit(shapeW, shapeH, _client.Width, _client.Height);
+                var target = PlayerPlan.Place(shapeW, shapeH, _client.Width, _client.Height);
                 if (bars || _frame == null)
                 {
                     using (var g = Graphics.FromHdc(hdc))
@@ -139,9 +139,10 @@ namespace Rewind
                     Planes = 1,
                     BitCount = 32
                 };
-                // 1:1 is the normal case (frames are decoded at the window's size); while a resize
-                // waits for the new decode, halftone keeps the stretched frame from looking blocky.
-                if (target.Width != _frameWidth || target.Height != _frameHeight) SetStretchBltMode(hdc, Halftone);
+                // 1:1 is the normal case (frames are decoded at the window's size). While a resize
+                // waits for the new decode the frame is stretched with the fast mode: HALFTONE took
+                // 65 ms a frame at 2382x1340 (measured 2026-11-28) and made playback ~2 fps.
+                if (target.Width != _frameWidth || target.Height != _frameHeight) SetStretchBltMode(hdc, ColorOnColor);
                 StretchDIBits(hdc, target.X, target.Y, target.Width, target.Height, 0, 0, _frameWidth, _frameHeight, _frame, ref header, 0, SrcCopy);
             }
         }

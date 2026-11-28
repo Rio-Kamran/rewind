@@ -101,6 +101,20 @@ namespace Rewind
         }
 
         /// <summary>
+        /// Where a frame goes in the box: at its own size, centred, when it fits and is within a few
+        /// pixels of filling it (the normal case: it was decoded for this box, rounded down to even
+        /// sizes), so it is drawn 1:1 with no stretching; otherwise fitted.
+        /// </summary>
+        public static Rectangle Place(int frameWidth, int frameHeight, int boxWidth, int boxHeight)
+        {
+            var fit = Fit(frameWidth, frameHeight, boxWidth, boxHeight);
+            if (fit.IsEmpty) return fit;
+            if (frameWidth <= boxWidth && frameHeight <= boxHeight && fit.Width - frameWidth <= 8 && fit.Height - frameHeight <= 8)
+                return new Rectangle((boxWidth - frameWidth) / 2, (boxHeight - frameHeight) / 2, frameWidth, frameHeight);
+            return fit;
+        }
+
+        /// <summary>
         /// The size ffmpeg should decode frames at so they paint 1:1 in the box: fitted, never bigger
         /// than the clip itself or MaxDecodeWidth, both sides even (yuv420 scalers want that).
         /// </summary>

@@ -55,6 +55,15 @@ namespace Rewind.Tests
                 Equal(new Rectangle(160, 0, 960, 540), PlayerPlan.Fit(1920, 1080, 1280, 540));
                 Equal(Rectangle.Empty, PlayerPlan.Fit(0, 0, 100, 100));
             });
+            Run("player: a frame decoded for the window is drawn 1:1, never stretched by a pixel", () =>
+            {
+                Equal(new Rectangle(1, 0, 2382, 1340), PlayerPlan.Place(2382, 1340, 2384, 1341));
+                var decoded = PlayerPlan.DecodeSize(2560, 1440, 1001, 999);
+                var placed = PlayerPlan.Place(decoded.Width, decoded.Height, 1001, 999);
+                Equal(decoded, placed.Size);
+                Equal(new Rectangle(0, 60, 1280, 720), PlayerPlan.Place(2560, 1440, 1280, 840)); // too big: fitted
+                Equal(new Rectangle(0, 0, 1920, 1080), PlayerPlan.Place(1280, 720, 1920, 1080)); // far too small: fitted
+            });
             Run("player: decode size is fitted, even, never bigger than the clip", () =>
             {
                 Equal(new Size(1280, 720), PlayerPlan.DecodeSize(2560, 1440, 1280, 840));
