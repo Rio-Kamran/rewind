@@ -42,6 +42,9 @@ namespace Rewind
         private readonly System.Windows.Forms.Timer _tick = new System.Windows.Forms.Timer { Interval = 50 };
         private readonly System.Windows.Forms.Timer _resizeTimer = new System.Windows.Forms.Timer { Interval = 200 };
         private readonly System.Windows.Forms.Timer _scrubTimer = new System.Windows.Forms.Timer { Interval = 70 };
+        private readonly System.Windows.Forms.Timer _keySeekTimer = new System.Windows.Forms.Timer { Interval = 70 };
+        private double _pendingKeySeek = -1;
+        private Point _lastMouse = new Point(int.MinValue, int.MinValue);
         private readonly Stopwatch _idle = Stopwatch.StartNew();
         private double _pendingScrub = -1;
         private bool _wasPlayingBeforeScrub;
@@ -60,10 +63,27 @@ namespace Rewind
             _media = media;
             _trim = trim;
             _player = new ClipPlayer(ffmpegPath, clip.Path, media, _surface.Present);
+            try { Build(media); }
+            catch
+            {
+                _player.Dispose(); // gives back the 1 ms timer and the job handle
+                throw;
+            }
+        }
+
+        /// <summary>The clip this window is playing (the clip window closes the player before renaming or deleting it).</summary>
+        public string ClipPath
+        {
+            get { return _clip.Path; }
+        }
+
+        private void Build(PlayerMedia media)
+        {
             _player.Ended += () => Ui(OnEnded);
+            _player.Failed += () => Ui(OnFailed);
             _player.Volume = s_volume / 100.0;
 
-            Text = Path.GetFileNameWithoutExtension(clip.Path) + " — Rewind";
+            Text = Path.GetFileNameWithoutExtension(_clip.Path) + " — Rewind";
             BackColor = Color.Black;
             KeyPreview = true;
             StartPosition = FormStartPosition.CenterScreen;
@@ -75,7 +95,7 @@ namespace Rewind
             _surface.SetVideoShape(media.Width, media.Height);
             _surface.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) TogglePlay(); };
             _surface.MouseDoubleClick += (s, e) => { if (e.Button == MouseButtons.Left) { TogglePlay(); ToggleFullScreen(); } };
-            _surface.MouseMove += (s, e) => Woke();
+            _surface.MouseMove += (s, e) => MouseMoved();
 
             BuildBar();
             Controls.Add(_surface);
@@ -84,6 +104,7 @@ namespace Rewind
             _tick.Tick += (s, e) => Tick();
             _resizeTimer.Tick += (s, e) => { _resizeTimer.Stop(); _player.Resize(DecodeSize()); };
             _scrubTimer.Tick += (s, e) => FlushScrub();
+            _keySeekTimer.Tick += (s, e) => FlushKeySeek();
         }
 
         /// <summary>Runs `ffmpeg -i` on the clip (about 0.1 s) and reads what the player needs. Throws with ffmpeg's reason when it isn't a playable video.</summary>
@@ -130,6 +151,7 @@ namespace Rewind
             _tick.Stop();
             _resizeTimer.Stop();
             _scrubTimer.Stop();
+            _keySeekTimer.Stop();
             if (_cursorHidden) { Cursor.Show(); _cursorHidden = false; }
             _player.Dispose();
             base.OnFormClosed(e);
@@ -143,6 +165,7 @@ namespace Rewind
                 _tick.Dispose();
                 _resizeTimer.Dispose();
                 _scrubTimer.Dispose();
+                _keySeekTimer.Dispose();
             }
             base.Dispose(disposing);
         }
@@ -166,7 +189,7 @@ namespace Rewind
                 case Keys.OemPeriod:
                     Step(1); return true;
                 case Keys.Home:
-                    _player.Seek(0); return true;
+                    _pendingKeySeek = -1; _player.Seek(0); return true;
                 case Keys.Up:
                     _volume.Value = Math.Min(100, _volume.Value + 10); return true;
                 case Keys.Down:
@@ -190,7 +213,7 @@ namespace Rewind
             _bar.Dock = DockStyle.Bottom;
             _bar.Height = 62;
             _bar.BackColor = BarColor;
-            _bar.MouseMove += (s, e) => Woke();
+            _bar.MouseMove += (s, e) => MouseMoved();
 
             _seek.Dock = DockStyle.Top;
             _seek.Duration = _media.DurationSeconds;
@@ -204,8 +227,8 @@ namespace Rewind
             {
                 _scrubTimer.Stop();
                 _pendingScrub = -1;
-                _player.Seek(seconds);
-                if (_wasPlayingBeforeScrub) _player.Play();
+                _player.Seek(seconds, _wasPlayingBeforeScrub);
+                UpdatePlayButton();
             };
 
             var row = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Padding = new Padding(6, 2, 6, 0), BackColor = BarColor };
@@ -300,7 +323,8 @@ namespace Rewind
         private static Size StartSize(PlayerMedia media)
         {
             var area = Screen.PrimaryScreen.WorkingArea;
-            var fit = PlayerPlan.Fit(media.Width, media.Height, (int)(area.Width * 0.75), (int)(area.Height * 0.75) - 62);
+            var fit = PlayerPlan.Fit(media.Width, media.Height,
+                Math.Min(media.Width, (int)(area.Width * 0.75)), Math.Min(media.Height, (int)(area.Height * 0.75) - 62));
             if (fit.IsEmpty) return new Size(1280, 780);
             return new Size(Math.Max(560, fit.Width + 16), Math.Max(380, fit.Height + 62 + 39));
         }
@@ -319,17 +343,34 @@ namespace Rewind
             UpdatePlayButton();
         }
 
+        /// <summary>±N seconds. Held keys repeat ~30 times a second: they add up here and one seek goes out every 70 ms.</summary>
         private void Jump(double seconds)
         {
-            _player.Seek(_player.Position + seconds);
+            QueueKeySeek(seconds);
         }
 
         /// <summary>One frame forward or back; pauses first, like every player's , and . keys.</summary>
         private void Step(int frames)
         {
             _player.Pause();
-            _player.Seek(_player.Position + frames / Math.Max(1, _media.Fps));
             UpdatePlayButton();
+            QueueKeySeek(frames / Math.Max(1, _media.Fps));
+        }
+
+        private void QueueKeySeek(double by)
+        {
+            var from = _pendingKeySeek >= 0 ? _pendingKeySeek : _player.Position;
+            _pendingKeySeek = PlayerPlan.ClampSeek(from + by, _media.DurationSeconds, _media.Fps);
+            UpdateTime(_pendingKeySeek);
+            _seek.Position = _pendingKeySeek;
+            if (!_keySeekTimer.Enabled) { FlushKeySeek(); _keySeekTimer.Start(); } // the first press goes at once
+        }
+
+        private void FlushKeySeek()
+        {
+            if (_pendingKeySeek < 0) { _keySeekTimer.Stop(); return; }
+            _player.Seek(_pendingKeySeek);
+            _pendingKeySeek = -1;
         }
 
         private void ToggleMute()
@@ -346,6 +387,13 @@ namespace Rewind
             _pendingScrub = -1;
         }
 
+        private void OnFailed()
+        {
+            if (IsDisposed) return;
+            UpdatePlayButton();
+            _time.Text = "Couldn't play from here (see rewind.log)";
+        }
+
         private void OnEnded()
         {
             if (IsDisposed) return;
@@ -357,18 +405,31 @@ namespace Rewind
         private void Tick()
         {
             UpdatePlayButton();
-            if (!_seek.Dragging)
+            if (!_seek.Dragging && _pendingKeySeek < 0)
             {
                 var at = _player.Position;
                 _seek.Position = at;
                 UpdateTime(at);
             }
             // Full screen: the bar and pointer tuck away after 2.5 s without the mouse moving.
-            if (_fullScreen && _player.Playing && _idle.ElapsedMilliseconds > 2500 && !_bar.ClientRectangle.Contains(_bar.PointToClient(Cursor.Position)))
+            if (_fullScreen && _player.Playing && _idle.ElapsedMilliseconds > 2500 && ActiveForm == this
+                && Bounds.Contains(Cursor.Position) && !_bar.ClientRectangle.Contains(_bar.PointToClient(Cursor.Position)))
             {
                 if (_bar.Visible) _bar.Visible = false;
                 if (!_cursorHidden) { Cursor.Hide(); _cursorHidden = true; }
             }
+        }
+
+        /// <summary>
+        /// Windows sends a fake mouse move whenever something under a still pointer changes (the bar
+        /// hiding resizes the picture), which would bring the bar straight back; only a real move counts.
+        /// </summary>
+        private void MouseMoved()
+        {
+            var at = Cursor.Position;
+            if (at == _lastMouse) return;
+            _lastMouse = at;
+            Woke();
         }
 
         private void Woke()

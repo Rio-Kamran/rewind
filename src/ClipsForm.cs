@@ -439,16 +439,43 @@ namespace Rewind
                 Say("Couldn't play it: " + error.Message);
                 return;
             }
-            var bounds = Rectangle.Empty;
-            if (_player != null && !_player.IsDisposed)
+            PlayerForm player;
+            try { player = new PlayerForm(_control.FfmpegPath, clip, media, (c, owner) => TrimClip(c, owner)); }
+            catch (Exception error)
             {
-                if (_player.WindowState == FormWindowState.Normal && _player.FormBorderStyle != FormBorderStyle.None) bounds = _player.Bounds;
-                _player.Close();
+                Log.Error("player: couldn't open " + clip.FileName + ": " + error);
+                Say("Couldn't play it: " + error.Message);
+                return; // the player that was already open stays open
             }
-            _player = new PlayerForm(_control.FfmpegPath, clip, media, (c, owner) => TrimClip(c, owner));
-            if (!bounds.IsEmpty) { _player.StartPosition = FormStartPosition.Manual; _player.Bounds = bounds; }
-            _player.FormClosed += (s, e) => { if (s == _player) _player = null; };
-            _player.Show();
+            var old = _player;
+            if (old != null && !old.IsDisposed)
+            {
+                if (old.WindowState == FormWindowState.Normal && old.FormBorderStyle != FormBorderStyle.None)
+                {
+                    player.StartPosition = FormStartPosition.Manual;
+                    player.Bounds = old.Bounds;
+                }
+                old.Close();
+            }
+            _player = player;
+            player.FormClosed += (s, e) => { if (s == _player) _player = null; };
+            try { player.Show(); }
+            catch (Exception error)
+            {
+                Log.Error("player: couldn't show " + clip.FileName + ": " + error);
+                player.Dispose();
+                _player = null;
+                Say("Couldn't play it: " + error.Message);
+            }
+        }
+
+        /// <summary>The player keeps the clip's file open; close it first so a rename or delete isn't refused as "in use".</summary>
+        private void LetGoOf(ClipInfo clip)
+        {
+            var player = _player;
+            if (player == null || player.IsDisposed) return;
+            if (!string.Equals(player.ClipPath, clip.Path, StringComparison.OrdinalIgnoreCase)) return;
+            player.Close(); // stops its ffmpegs and waits for them to exit
         }
 
         private void ShowInFolder()
@@ -480,6 +507,7 @@ namespace Rewind
             if (wanted.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) { Say("That name has characters a file can't have."); return; }
             var target = Path.Combine(Path.GetDirectoryName(clip.Path) ?? "", wanted + extension);
             if (File.Exists(target)) { Say("There's already a clip called that."); return; }
+            LetGoOf(clip);
             try
             {
                 File.Move(clip.Path, target);
@@ -504,6 +532,7 @@ namespace Rewind
                 return;
             }
             DisarmDelete();
+            LetGoOf(clip);
             try
             {
                 Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(clip.Path,

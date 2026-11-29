@@ -64,10 +64,11 @@ namespace Rewind.Tests
                 Equal(new Rectangle(0, 60, 1280, 720), PlayerPlan.Place(2560, 1440, 1280, 840)); // too big: fitted
                 Equal(new Rectangle(0, 0, 1920, 1080), PlayerPlan.Place(1280, 720, 1920, 1080)); // far too small: fitted
             });
-            Run("player: decode size is fitted, even, never bigger than the clip", () =>
+            Run("player: decode size is fitted, even, enlarges small clips, capped at 2560 wide", () =>
             {
                 Equal(new Size(1280, 720), PlayerPlan.DecodeSize(2560, 1440, 1280, 840));
-                Equal(new Size(1920, 1080), PlayerPlan.DecodeSize(1920, 1080, 3840, 2160));
+                Equal(new Size(2560, 1440), PlayerPlan.DecodeSize(1920, 1080, 3840, 2160));
+                Equal(new Size(1746, 982), PlayerPlan.DecodeSize(1280, 720, 1746, 982)); // a small Discord copy fills the window
                 var odd = PlayerPlan.DecodeSize(2560, 1440, 1001, 999);
                 Equal(0, odd.Width % 2); Equal(0, odd.Height % 2); True(odd.Width <= 1001, "fits");
                 Equal(new Size(2560, 1440), PlayerPlan.DecodeSize(3840, 2160, 5000, 5000));

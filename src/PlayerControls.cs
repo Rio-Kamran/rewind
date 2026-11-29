@@ -231,14 +231,25 @@ namespace Rewind
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
-            if (_dragging) ScrubTo(e.X, Scrub);
+            if (_dragging && (e.Button & MouseButtons.Left) != 0) ScrubTo(e.X, Scrub);
+        }
+
+        /// <summary>Alt+Tab, the Win key or another window can take the mouse mid-drag; no MouseUp follows, so end the drag here.</summary>
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            base.OnMouseCaptureChanged(e);
+            if (!_dragging) return;
+            _dragging = false;
+            Invalidate();
+            var committed = Committed;
+            if (committed != null) committed(_position);
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
             if (!_dragging) return;
-            _dragging = false;
+            _dragging = false; // first, so the capture change below doesn't commit a second time
             Capture = false;
             ScrubTo(e.X, Committed);
         }

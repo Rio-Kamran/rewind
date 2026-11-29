@@ -35,6 +35,10 @@ namespace Rewind
             public volatile bool AudioDone;
             public volatile bool Stopped;
             public volatile bool Finished;
+            /// <summary>The first frame is on screen: the clock may run from here (not before, or the first frames all count as late).</summary>
+            public bool ClockStarted;
+            public bool AudioLaunched;
+            public string AudioArgs;
             public WaveOut Out;
             public double SwBase;
             public readonly Stopwatch Sw = new Stopwatch();
@@ -54,9 +58,12 @@ namespace Rewind
         private Size _size;
         private double _volume = 1;
         private bool _disposed;
+        private byte[][] _frameBuffers = new byte[0][];
 
         /// <summary>Raised on the video thread when playback reaches the end of the clip (and pauses there).</summary>
         public event Action Ended;
+        /// <summary>Raised on the video thread when the picture can't be decoded (ffmpeg failed); playback is paused.</summary>
+        public event Action Failed;
 
         public ClipPlayer(string ffmpegPath, string clipPath, PlayerMedia media, FramePresenter present)
         {
@@ -126,18 +133,22 @@ namespace Rewind
             Run run;
             lock (_gate) run = _run;
             if (run == null) return;
-            if (run.Finished || (_media.DurationSeconds > 0 && Clock(run) >= _media.DurationSeconds - 0.05))
+            if (run.Finished)
             {
-                Begin(0, true); // at the end: Play means again from the top
+                Begin(0, true); // played to the end (or failed): Play means again from the top
                 return;
             }
             lock (run)
             {
                 if (run.Playing) return;
                 run.Playing = true;
-                run.Sw.Start();
-                if (run.Out != null) run.Out.Resume();
+                if (run.ClockStarted)
+                {
+                    run.Sw.Start();
+                    if (run.Out != null) run.Out.Resume();
+                }
             }
+            StartAudio(run);
         }
 
         public void Pause()
@@ -156,6 +167,12 @@ namespace Rewind
         public void Seek(double seconds)
         {
             Begin(seconds, Playing);
+        }
+
+        /// <summary>Seek and set playing in one step (a scrub release), so landing on the last frame doesn't count as "at the end".</summary>
+        public void Seek(double seconds, bool play)
+        {
+            Begin(seconds, play);
         }
 
         /// <summary>The window changed size: decode at the new size from where it is now (no-op when unchanged).</summary>
@@ -189,7 +206,10 @@ namespace Rewind
                 run = _run;
                 _run = null;
             }
-            if (run != null) Stop(run);
+            if (run != null)
+            {
+                Stop(run, 1000); // waits, so the clip's file is free for a rename or delete straight after
+            }
             if (_job != null) _job.Dispose();
             timeEndPeriod(1);
         }
@@ -213,9 +233,9 @@ namespace Rewind
             }
             if (old != null) Stop(old);
 
-            var audioArgs = PlayerPlan.AudioArgs(_clip, run.Start, tracks);
-            run.HasAudio = audioArgs != null;
-            if (play) run.Sw.Start();
+            run.AudioArgs = PlayerPlan.AudioArgs(_clip, run.Start, tracks);
+            run.HasAudio = run.AudioArgs != null;
+            var buffers = Buffers(size);
             try
             {
                 // Frames come through a named pipe buffering two frames: stdout's 4 KB pipe dropped
@@ -224,18 +244,52 @@ namespace Rewind
                 var frameBytes = size.Width * size.Height * 4;
                 run.Pipe = new NamedPipeServerStream(pipeName, PipeDirection.In, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, Math.Min(frameBytes * 2, 32 << 20), 0);
                 var connected = run.Pipe.BeginWaitForConnection(null, null);
-                Launch(run, PlayerPlan.VideoArgs(_clip, run.Start, size.Width, size.Height, _media.Fps, @"\\.\pipe\" + pipeName), "video");
-                new Thread(() => VideoLoop(run, connected, size)) { IsBackground = true, Name = "rewind-player-video" }.Start();
-                if (run.HasAudio)
-                {
-                    var audio = Launch(run, audioArgs, "audio");
-                    new Thread(() => AudioLoop(run, audio)) { IsBackground = true, Name = "rewind-player-audio" }.Start();
-                }
+                var video = Launch(run, PlayerPlan.VideoArgs(_clip, run.Start, size.Width, size.Height, _media.Fps, @"\\.\pipe\" + pipeName), "video");
+                new Thread(() => VideoLoop(run, video, connected, size, buffers)) { IsBackground = true, Name = "rewind-player-video" }.Start();
+                if (play) StartAudio(run); // a paused seek (scrubbing, frame steps) needs no sound yet
             }
             catch (Exception error)
             {
                 Log.Error("player: couldn't start ffmpeg: " + error.Message);
+                Halt(run);
                 Stop(run);
+            }
+        }
+
+        /// <summary>Starts the run's audio ffmpeg the first time it is wanted (once per run).</summary>
+        private void StartAudio(Run run)
+        {
+            lock (run)
+            {
+                if (!run.HasAudio || run.AudioLaunched || run.Stopped) return;
+                run.AudioLaunched = true;
+            }
+            try
+            {
+                var audio = Launch(run, run.AudioArgs, "audio");
+                new Thread(() => AudioLoop(run, audio)) { IsBackground = true, Name = "rewind-player-audio" }.Start();
+            }
+            catch (Exception error)
+            {
+                Log.Warn("player: couldn't start the audio ffmpeg: " + error.Message + " (carrying on without sound)");
+                lock (run)
+                {
+                    run.AudioDone = true;
+                    run.SwBase = run.Start;
+                    if (run.Playing && run.ClockStarted) run.Sw.Start();
+                }
+            }
+        }
+
+        /// <summary>Two frame buffers for this size, kept from run to run while the size stays the same (seeks don't allocate 30 MB each).</summary>
+        private byte[][] Buffers(Size size)
+        {
+            var bytes = size.Width * size.Height * 4;
+            lock (_gate)
+            {
+                if (_frameBuffers.Length != 2 || _frameBuffers[0].Length != bytes)
+                    _frameBuffers = new[] { new byte[bytes], new byte[bytes] };
+                return _frameBuffers;
             }
         }
 
@@ -269,10 +323,17 @@ namespace Rewind
             };
             process.BeginErrorReadLine();
             lock (run.Processes) run.Processes.Add(process);
+            if (run.Stopped) Stop(run); // replaced while this one was starting: don't leave it running
             return process;
         }
 
         private static void Stop(Run run)
+        {
+            Stop(run, 0);
+        }
+
+        /// <summary>Kills the run's ffmpegs and closes its pipe; waits up to <paramref name="waitMs"/> for them to be gone, then lets go of the handles.</summary>
+        private static void Stop(Run run, int waitMs)
         {
             run.Stopped = true;
             Process[] processes;
@@ -285,6 +346,17 @@ namespace Rewind
             }
             var pipe = run.Pipe;
             if (pipe != null) pipe.Dispose(); // unblocks a read or a wait for ffmpeg to connect
+            var clock = Stopwatch.StartNew();
+            foreach (var process in processes)
+            {
+                if (waitMs > 0)
+                {
+                    try { process.WaitForExit(Math.Max(0, waitMs - (int)clock.ElapsedMilliseconds)); }
+                    catch (InvalidOperationException) { }
+                    catch (System.ComponentModel.Win32Exception) { }
+                }
+                process.Dispose();
+            }
         }
 
         private static void Halt(Run run)
@@ -309,10 +381,8 @@ namespace Rewind
             }
         }
 
-        private void VideoLoop(Run run, IAsyncResult connected, Size size)
+        private void VideoLoop(Run run, Process video, IAsyncResult connected, Size size, byte[][] buffers)
         {
-            var frameBytes = size.Width * size.Height * 4;
-            var buffers = new[] { new byte[frameBytes], new byte[frameBytes] };
             var which = 0;
             var frames = 0;
             var lastShown = Stopwatch.StartNew();
@@ -320,8 +390,19 @@ namespace Rewind
             var dropped = 0;
             try
             {
-                // ffmpeg opens the pipe ~0.1 s after it starts; give up after 10 s (it failed and logged why).
-                if (!connected.AsyncWaitHandle.WaitOne(10000)) { if (!run.Stopped) Log.Warn("player: ffmpeg never opened the video pipe"); return; }
+                // ffmpeg opens the pipe ~0.1 s after it starts. If it exits first (or 10 s pass), it failed
+                // and its own log line says why: stop here, paused, rather than "play" a black screen.
+                var waited = Stopwatch.StartNew();
+                while (!connected.AsyncWaitHandle.WaitOne(100))
+                {
+                    if (run.Stopped) return;
+                    if (HasExited(video) || waited.ElapsedMilliseconds > 10000)
+                    {
+                        Log.Warn("player: the video ffmpeg never opened its pipe");
+                        Fail(run);
+                        return;
+                    }
+                }
                 var stream = run.Pipe;
                 stream.EndWaitForConnection(connected);
                 while (!run.Stopped)
@@ -338,10 +419,18 @@ namespace Rewind
                     }
                     if (run.Stopped) return;
                     _present(buffer, size.Width, size.Height);
+                    if (frames == 1) StartClock(run);
                     lastShown.Restart();
                     which ^= 1;
                 }
                 if (run.Stopped) return;
+                if (frames == 0)
+                {
+                    // Nothing decoded: a broken clip, not an end. No Ended, so Loop can't spin on it.
+                    Log.Warn(string.Format("player: no frames from {0:0.0} s", run.Start));
+                    Fail(run);
+                    return;
+                }
                 // Out of frames: wait for the clock to reach the end of the last one, then stop there.
                 if (!WaitFor(run, run.Start + frames / fps)) return;
                 run.Finished = true;
@@ -351,12 +440,40 @@ namespace Rewind
                 var ended = Ended;
                 if (ended != null) ended();
             }
-            catch (IOException) { /* the run was replaced and its ffmpeg killed */ }
-            catch (ObjectDisposedException) { }
             catch (Exception error)
             {
-                if (!run.Stopped) Log.Error("player video: " + error.Message);
+                // IOException / ObjectDisposedException are normal when a newer run killed this one.
+                if (!run.Stopped) { Log.Error("player video: " + error.Message); Fail(run); }
             }
+        }
+
+        /// <summary>The first frame is up: start the clock (and the speakers, if they are waiting) now.</summary>
+        private static void StartClock(Run run)
+        {
+            lock (run)
+            {
+                if (run.ClockStarted) return;
+                run.ClockStarted = true;
+                if (!run.Playing) return;
+                run.Sw.Start();
+                if (run.Out != null) run.Out.Resume();
+            }
+        }
+
+        /// <summary>The run can't go on: pause it where it is and say so (Playing turns false, the button shows Play).</summary>
+        private void Fail(Run run)
+        {
+            run.Finished = true;
+            Halt(run);
+            lock (_gate) if (_run != run) return;
+            var failed = Failed;
+            if (failed != null) failed();
+        }
+
+        private static bool HasExited(Process process)
+        {
+            try { return process.HasExited; }
+            catch (InvalidOperationException) { return true; }
         }
 
         private void AudioLoop(Run run, Process audio)
@@ -368,7 +485,7 @@ namespace Rewind
                 lock (run)
                 {
                     run.Out = output;
-                    if (!run.Playing) output.Pause();
+                    if (!run.Playing || !run.ClockStarted) output.Pause(); // the first frame starts it
                 }
                 var stream = audio.StandardOutput.BaseStream;
                 var chunk = new byte[output.BufferBytes];
@@ -382,8 +499,6 @@ namespace Rewind
                 }
                 while (!run.Stopped && !output.Drained) Thread.Sleep(10);
             }
-            catch (IOException) { }
-            catch (ObjectDisposedException) { }
             catch (Exception error)
             {
                 if (!run.Stopped) Log.Warn("player audio: " + error.Message + " (carrying on without sound)");
@@ -396,7 +511,8 @@ namespace Rewind
                     run.SwBase = run.Start + (output == null ? 0 : output.PlayedSeconds);
                     run.AudioDone = true;
                     run.Out = null;
-                    if (run.Playing) run.Sw.Restart(); else run.Sw.Reset();
+                    run.Sw.Reset();
+                    if (run.Playing && run.ClockStarted) run.Sw.Start();
                 }
                 if (output != null) output.Dispose();
             }

@@ -115,14 +115,15 @@ namespace Rewind
         }
 
         /// <summary>
-        /// The size ffmpeg should decode frames at so they paint 1:1 in the box: fitted, never bigger
-        /// than the clip itself or MaxDecodeWidth, both sides even (yuv420 scalers want that).
+        /// The size ffmpeg should decode frames at so they paint 1:1 in the box: fitted (bigger than the
+        /// clip too, so ffmpeg's bilinear scaler enlarges a small clip rather than a blocky GDI stretch),
+        /// never wider than MaxDecodeWidth, both sides even (yuv420 scalers want that).
         /// </summary>
         public static Size DecodeSize(int videoWidth, int videoHeight, int boxWidth, int boxHeight)
         {
             if (videoWidth <= 0 || videoHeight <= 0) return Size.Empty;
             var fit = Fit(videoWidth, videoHeight, Math.Max(2, boxWidth), Math.Max(2, boxHeight));
-            var w = Math.Min(fit.Width, Math.Min(videoWidth, MaxDecodeWidth));
+            var w = Math.Min(fit.Width, MaxDecodeWidth);
             var h = (int)Math.Round(w * (double)videoHeight / videoWidth);
             if (h > fit.Height) { h = fit.Height; w = (int)Math.Round(h * (double)videoWidth / videoHeight); }
             w = Math.Max(2, w & ~1);
